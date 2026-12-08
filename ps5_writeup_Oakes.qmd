@@ -107,11 +107,11 @@ kept |>
 nrow(kept)
 ```
 
-Of the 121 series, the lasso keeps 19. The five series with the largest parameters in absolute value terms are: All Employees: Trade, Transportation, and Utilities (USTPU), All Employees: Nondurable Goods (NDMANEMP), IP: Materials (IPMAT), Housing Starts, West (HOUSTW), and CPI: Services (CUSR0000SAS).
+Of the 121 series, the lasso keeps 19. The five series with the largest parameters in absolute value terms are: All Employees: Trade, Transportation, and Utilities (`USTPU`), All Employees: Nondurable Goods (`NDMANEMP`), IP: Materials (`IPMAT`), Housing Starts, West (`HOUSTW`), and CPI: Services (`CUSR0000SAS`).
 
 The signs of these parameters match what I would expect to see when using these data to forecast next month's change in the unemployment rate. As the number of employees in certain industries, the amount of industrial production, or the amount of housing starts increases, one would expect the unemployment rate to decrease, since these all signify job opportunities and economic growth. The CPI being positively correlated with the unemployment rate makes sense too; as prices increase, the economy becomes a little more strained and unemployment tends to go up.
 
-Interestingly enough, UNRATE itself is not among the parameters. This does not surprise me; it was likely highly correlated with one of the kept series and randomly chosen to be dropped along with many other correlated series.
+Interestingly enough, `UNRATE` itself is not among the parameters. This does not surprise me; it was likely highly correlated with one of the kept series and randomly chosen to be dropped along with many other correlated series.
 
 Now, let's test the forecast accuracy of the penalized forecasting models against each other and an AR(1) regression for the change in unemployment.
 
@@ -362,6 +362,89 @@ elec_accuracy(elec_fc2) |>
 As is evident with the above error metrics, the temperature lag helps both models reduce their errors, but it helps the quadratic model more and makes it the most accurate model overall. This shows that choosing a model that includes features better built for the forecasting situation at hand is more helpful than just using a fancier model.
 
 ## Forecasting Recessions
+
+Our final forecasting challenge of the day is comparing methods of forecasting recessions at short and long horizons. We will do this using four monthly series from FRED: the National Bureau of Economic Research recession indicator (`USREC`), the 10-year Treasury yield (`GS10`), the 3-month Treasury bill rate (`TB3MS`), and the unemployment rate (`UNRATE`). We will forecast the chance of a recession each month between December 1979 and December 2024 using a benchmark model (where the probability of recession is the share of recession months in the training sample), a logit with the term spread (which is the 10-year yield minus the 3-month T-bill rate), a logit with the unemployment change over the last three months, a logit with both predictors, and a random forest classifier with both predictors.
+
+Below is a `kable` of the Brier scores and AUC of the models predicting the probability of recession for a short horizon (three months, first `kable`) and a long horizon (12 months, second `kable`).
+
+```{r}
+#| echo: false
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(read_rds("results/rec_fc_3.rds")) |>
+  knitr::kable(digits = 3)
+
+score(read_rds("results/rec_fc_12.rds")) |>
+  knitr::kable(digits = 3)
+
+```
+
+At h = 3 (three month horizon), the predictor that works best is the logit model using the change in the unemployment rate over the last three months. At h = 12 (12 month horizon), the predictor that works best is the logit model using the term spread. Neither model beats the benchmark at both horizons.
+
+As for why the best predictor would change at a different horizon, we know that the term spread is a pretty good recession indicator about a year or two down the line. As for the unemployment rate, that metric spiking might be a more direct indicator of the current state of the economy—it hits faster and therefore is a better indicator of whether the economy might be in a recession three months from now.
+
+The random forest performs better than the logit term spread model when h = 3, but performs the worst out of all the models at the 12 month horizon. A flexible machine learning model might struggle here because there are relatively few recessions in the data, and as a result, the model doesn't have much information to work with to determine the conditions for a recession, and therefore might end up fitting the forecasting model too closely to the data (which handicaps the model's ability to make out-of-sample forecasts).
+
+Something interesting arises when we plot the h = 3 forecasts from the logit model with the unemployment change predictor, shading in actual recession months.
+
+```{r}
+#| echo: false
+
+read_rds("results/rec_fc_3.rds") |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+```
+
+The forecast probability of a recession occurring tends to spike once a recession is already under way, which makes it a not very effective tool to use when trying to forecast and prevent recessions. A policymaker needs to find some other way to forecast recessions three months ahead that aren't this specific model.
+
+If we plot the ROC curve for these same forecasts and check for their calibration, the problems with this model become more clear.
+
+```{r}
+#| echo: false
+
+roc_3 <- roc(read_rds("results/rec_fc_3.rds")$y, read_rds("results/rec_fc_3.rds")$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y)) |>
+  knitr::kable(digits = 3)
+
+```
+
+This indicates that the forecasts are not calibrated well enough. The forecasts are too high in the (0, 0.1\], (0.1, 0.2\], (0.4, 1\] bins, and the forecasts were too low in the (0.2, 0.4\] bin.
+
+Supposing that a manufacturer will cut back on production plans if the forecast probability of a recession in three months is above 25%, the true positive rate and false positive rate of this rule would be:
+
+```{r}
+#| echo: false
+
+read_rds("results/rec_fc_3.rds") |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25)) |>
+  knitr::kable(digits = 3)
+
+```
+
+When the TPR = 0.491, it means that when the three-month unemployment logit model predicts that there is greater than 25% chance of a recession in the next three months, there ends up actually being a recession 49.1% of the time.
+
+When the FPR = 0.0582, it means that when the model predicts that there is a greater than 25% there will be a recession, there isn't actually a recession 5.82% of the time.
+
+If a missed recession is much more costly for the manufacturer than a false alarm, they should lower their current 25% threshold. Currently, the false positive rate isn't very high, but the true positive rate isn't above 50%. If the manufacturer really wants to make sure they catch those true positives as often as possible, they should lower their standards for when to cut back production. Then, they will be able to catch recessions in cases where the model is less certain of a recession but it ends up happening anyway.
 
 ## Reflection
 
