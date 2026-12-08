@@ -96,7 +96,7 @@ unrate_results <- tibble(
   MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
 unrate_results
 
-saveRDS(unrate_results, "results/unrate_results.rds")
+unrate_results <- saveRDS(unrate_results, "results/unrate_results.rds")
 
 # There are 360 forecasts for each model in the horse race, totaling to 1080 forecasts made.
 # The model that forecasts the best, according to both the RMSE and MAE, is the lasso model. Relative to the AR(1) model, it reduces the RMSE by (0.136-0.152)/0.152  = -0.1053 or 10.53%.
@@ -229,7 +229,7 @@ elec_accuracy <- function(fc) {
 }
 elec_accuracy(elec_fc)
 
-saveRDS(elec_fc, "results/elect_fc.rds")
+elec_fc <- saveRDS(elec_fc, "results/elect_fc.rds")
 
 # Model ranks: 1 = boosting, 2 = quadratic, 3 = forest, 4 = linear, 5 = seasonal random walk
 # Compared to what we found for total daily demand in class, this is a little different... though I'll need to check. I believe quadratic was the best in that case, followed by boosting.
@@ -259,7 +259,98 @@ for (k in seq_along(refit_dates)) {
 }
 elec_accuracy(elec_fc2)
 
-saveRDS(elec_fc2, "results/elect_fc2.rds")
+elec_fc2 <- saveRDS(elec_fc2, "results/elect_fc2.rds")
 
 # The temperature lag helps both models reduce their errors, but it helps the quadratic model more and makes it the most accurate overall. This really shows that choosing a model that includes better and more predictive features is much more helpful than the fancier model with more sophisticated structure.
+
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+# At h = 3, the predictor that works best is the logit model using the change in the unemployment rate over the last three months.
+# At h= 12, the predictor that works best is the logit model using the term spread. Neither model beats the benchmark at both horizons. 
+# As for why the best predictor would change at a different horizon... well, we know that the term spread is a pretty good recession indicator about a year or two down the line. As for the unemployment rate, that spiking might be a more direct indicator of the state of the economy---it hits faster and therefore is a better indicator of what the economy might look like in a shorter time horizon of three months.
+
+# The random forest performs better than the logit term spread model when h = 3, but performs the worst out of all the models at the 12 month horizon. A flexible machine learning model might struggle here because there are few recessions, and as a result, the model doesn't have much data to work with to determine the conditions for a recession and therefore might end up fitting the forecasting model too closely to the data for actual recessions.
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+# The forecast probability of a recession occurring tends to spike once a recession is already under way, which makes it a not very effective tool to use when trying to forecast and prevent recessions. A policymaker needs to find some other way to forecast recessions that aren't this specific model.
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+# This indicates that the forecasts are not calibrated very well. The forecasts are too high in the (0, 0.1], (0.1, 0.2], (0.4, 1] bins. The forecasts were too low in the (0.2, 0.4] bin.
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# When the TPR = 0.491, it means that when the three-month unemployment logit model predicts that there is greater than 25% chance of a recession in the next three months, there ends up being a recession 49.1% of the time.
+# When the FPR = 0.0582, it means that when the model predicts that there is a greater than 25% there will be a recession, there isn't actually a recession 5.82% of the time. 
+# If a missed recession is much more costly for the manufacturer than a false alarm, they should lower their current 25% threshold. Currently, the false positive rate isn't very high, but the true positive rate isn't above 50%. If the manufacturer really wants to make sure they catch those true positives as often as possible, they should lower their standards for when to cut back production. Then, they will be able to catch recessions in cases where the model is less certain of a recession but it ends up happening anyway.
 
