@@ -1,0 +1,220 @@
+---
+title: "Problem Set 5"
+author: "Suzy Oakes"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+**GitHub repo:** <https://github.com/SEOAKES/EC_422_PS5_Oakes>
+
+## Penalized Regression
+
+The data used for this first section are the 121 FRED-MD series, transformed according to their transformation codes. We will use these data to building models that forecast the monthly change in the unemployment rate (in percentage points). In order to do so, we will first create a training sample (from 1960 to 1979) and a validation sample (from 1980 to 1989) from the series.
+
+```{r}
+#| echo: false
+
+library(tidyverse)
+library(fpp3)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(fredr)
+library(pROC)
+
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+
+fm_u <- fm |>
+  mutate(y_next = lead(UNRATE)) |>     # next month's change in the unemployment rate
+  filter(!is.na(y_next))
+
+X <- fm_u |> select(-date, -y_next) |> as.matrix()   # predictors: all series this month
+y <- fm_u$y_next                                     # target: next month's change
+
+train <- fm_u$date < as.Date("1979-12-01")                                     # 1960-1979
+val   <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01") # 1980-1989
+
+X_train <- X[train, ]
+y_train <- y[train]
+X_val   <- X[val, ]
+y_val   <- y[val]
+
+mean(y_train)
+mean(y_val)
+```
+
+The mean of the training sample is 0.0025, or a 0.25% increase in next month's unemployment rate. The mean of the validation sample is -0.005, or a 0.5% decrease in next month's unemployment rate.
+
+The means of these numbers are pretty close to zero. This means that over each sample, the change in next month's unemployment rate on average is not very high. This makes sense, because it's unlikely for the unemployment rate to change by an extremely large amount month-by-month.
+
+Using these data samples, we want to test 60 values of 𝜆 to find the ones that output the smallest RMSE for two penalized regression models: lasso and ridge. We will use the training sample to produce forecasts with the lambda values and the validation sample to test their forecast accuracy. Below are the chosen 𝜆 values for each model type and a plot of the relationship between the size of 𝜆 and the associated RMSE for a given 𝜆 value for each model type.
+
+```{r}
+#| echo: false
+
+grid <- 10^seq(2, -3, length.out = 60)
+
+fit_lasso <- glmnet(X_train, y_train, alpha = 1, lambda = grid)
+fit_ridge <- glmnet(X_train, y_train, alpha = 0, lambda = grid)
+
+validation <- bind_rows(
+  tibble(method = "Lasso", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_lasso, X_val))^2))),
+  tibble(method = "Ridge", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_ridge, X_val))^2))))
+
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() +
+  scale_x_log10() +
+  labs(title = "Validation RMSE, 1980-1989",
+       x = "lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+
+lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
+lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
+c(lasso = lam_lasso, ridge = lam_ridge)
+```
+
+The value of 𝜆 chosen for the lasso method is 0.0126, and the 𝜆 chosen for the ridge model is 0.2868.
+
+When 𝜆 is very small, the model parameters are not penalized much and are closely to the regular OLS parameter estimates. Since regular OLS estimates can struggle with accuracy without shrinkage (because it fits too much noise), as 𝜆 estimates get smaller, the validation RMSE climbs.
+
+When 𝜆 is very large, the parameters are heavily penalized and more strongly shrunk towards zero. At some point, they're penalized so much that they essentially become zero, which is why at a certain point (seen most clearly with the lasso model) in the plot, the validations RMSE plateaus—increasing shrinkage any more no longer changes the RMSE.
+
+Each end of the plot forecasts poorly because penalizing the parameter estimates too much means even the useful parameters might be biased down to zero too much to forecast accurately. In constrast, not penalizing enough means that the parameter estimates are too close to the OLS estimates and may be fitting a lot of noise in the data.
+
+Next, we will estimate the lasso model on the training and validation samples together and list the parameters kept:
+
+```{r}
+#| echo: false
+
+first <- fm_u$date < as.Date("1989-12-01")
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+
+kept |>
+  knitr::kable(digits = 3)
+nrow(kept)
+```
+
+Of the 121 series, the lasso keeps 19. The five series with the largest parameters in absolute value terms are: All Employees: Trade, Transportation, and Utilities (USTPU), All Employees: Nondurable Goods (NDMANEMP), IP: Materials (IPMAT), Housing Starts, West (HOUSTW), and CPI: Services (CUSR0000SAS).
+
+The signs of these parameters match what I would expect to see when using these data to forecast next month's change in the unemployment rate. As the number of employees in certain industries, the amount of industrial production, or the amount of housing starts increases, one would expect the unemployment rate to decrease, since these all signify job opportunities and economic growth. The CPI being positively correlated with the unemployment rate makes sense too; as prices increase, the economy becomes a little more strained and unemployment tends to go up.
+
+Interestingly enough, UNRATE itself is not among the parameters. This does not surprise me; it was likely highly correlated with one of the kept series and randomly chosen to be dropped along with many other correlated series.
+
+Now, let's test the forecast accuracy of the penalized forecasting models against each other and an AR(1) regression for the change in unemployment.
+
+```{r}
+#| echo: false
+
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]           # this month's change in unemployment, for the AR(1)
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)               # rows in this training sample
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
+
+unrate_results |>
+  knitr::kable(digits = 3)
+```
+
+There are 360 forecasts for each model in the horse race, totaling to 1080 forecasts made. The model that forecasts the best, according to both the RMSE and MAE, is the lasso model. Relative to the AR(1) model, it reduces the RMSE by (0.136-0.152)/0.152 = -0.1053 or 10.53%.
+
+But are the differences in forecast accuracy between the AR(1) model and the lasso model statistically significant?
+
+```{r}
+#| echo: false
+
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+```
+
+Since the p-value is approximately equal to 0.0002, we reject the null hypothesis of equal forecast accuracy between the AR(1) and lasso models at the 1% level, meaning the lasso model is significantly more accurate than the AR(1) model.
+
+Another question arises: does the lasso model keep the same number of series in every training sample? Let's investigate this by plotting the number of kept series by the date.
+
+```{r}
+#| echo: false
+
+ggplot(tibble(date = fm_u$date[origins], n_kept), aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of Series Kept When Forecasting with the Lasso Model, 1990-2019",
+       x = "Date", y = "Number of Series") +
+  scale_y_continuous(breaks = seq(15, 25, by = 1)) +
+  theme_minimal()
+```
+
+As it turns out, the lasso model does not keep the same number of series in each training sample. This means that the lasso's choice of predictors is not very stable. The number of chosen series ranges from 15 to 24, and different time periods seem to be connected to the number of kept series. Clearly, as the economy changes over time, it becomes less advantageous to use the same number of series to predict the change in unemployment in the next month.
+
+Now, we want to consider the matter of sparse versus dense problems in forecasting. We will compare the forecast accuracy of the ridge and lasso models using forecasts of next month's unemployment rate and next month's log level of total new privately owned housing starts.
+
+```{r}
+#| echo: false
+
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>            # choose lambda on the validation sample
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+penalized_race("UNRATE") |>
+  knitr::kable(digits = 3) # should match your results in 2.4
+penalized_race("HOUST")|>
+  knitr::kable(digits = 3)
+```
+
+For housing starts, the lasso model performs significantly better than the ridge model. The reason why the ridge model does so much worse here than it did for employment because the log level of housing starts is best predicted using the previous month's value of the target variable. It's a target variable with some serious persistence... At any rate, the lasso model performs well in a sparse world, where there are very few parameters that matter and the rest can be shrunk all the way to zero. This is the case here, especially because one variable matters way more than the rest. With the ridge model, every data set from FRED-MD is being kept, just shrunk down somewhat, but that's not what's needed here; it just ends up leaving too much noise in the model. Similarly, an AR(1) model only predicts the target variable using its most recent lag, which is a forecasting method that eliminates noise similarly to the lasso model.
+
+## Peak Electricity Demand
+
+## Forecasting Recessions
+
+## Reflection
+
+A short paragraph (4–6 sentences) on the problem set as a whole. In which of your horse races did a machine learning method win, and in which did a simpler model win? Based on this, describe the kind of forecasting problem in which you would expect a machine learning method to be worth the extra effort.
