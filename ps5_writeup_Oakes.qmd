@@ -416,7 +416,7 @@ If we plot the ROC curve for these same forecasts and check for their calibratio
 roc_3 <- roc(read_rds("results/rec_fc_3.rds")$y, read_rds("results/rec_fc_3.rds")$logit_unemp, quiet = TRUE)
 plot(roc_3, legacy.axes = TRUE)
 
-rec_fc_3 |>
+read_rds("results/rec_fc_3.rds") |>
   mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
   group_by(bin) |>
   summarise(months = n(),
@@ -442,10 +442,14 @@ read_rds("results/rec_fc_3.rds") |>
 
 When the TPR = 0.491, it means that when the three-month unemployment logit model predicts that there is greater than 25% chance of a recession in the next three months, there ends up actually being a recession 49.1% of the time.
 
-When the FPR = 0.0582, it means that when the model predicts that there is a greater than 25% there will be a recession, there isn't actually a recession 5.82% of the time.
+When the FPR = 0.058, it means that when the model predicts that there is a greater than 25% there will be a recession, there isn't actually a recession 5.8% of the time.
 
 If a missed recession is much more costly for the manufacturer than a false alarm, they should lower their current 25% threshold. Currently, the false positive rate isn't very high, but the true positive rate isn't above 50%. If the manufacturer really wants to make sure they catch those true positives as often as possible, they should lower their standards for when to cut back production. Then, they will be able to catch recessions in cases where the model is less certain of a recession but it ends up happening anyway.
 
 ## Reflection
 
-A short paragraph (4–6 sentences) on the problem set as a whole. In which of your horse races did a machine learning method win, and in which did a simpler model win? Based on this, describe the kind of forecasting problem in which you would expect a machine learning method to be worth the extra effort.
+Machine learning methods won these forecasting horse races: next month's unemployment rate (lasso model), housing starts (lasso model) tomorrow's peak electricity demand without temperature lags (boosting model), 3 month recession probability (logit with unemployment rate), and the 12 month recession probability (logit with term spread).
+
+In contrast, the simpler models won in housing starts (though the AR(1) model didn't beat the lasso model, it *did* beat the ridge model) and electricity demand with temperature lags (quadratic temperature regression).
+
+The kind of forecasting problem I would expect a machine learning method to be worth the extra effort for would be a dense forecasting problem that utilizes some tens or even hundreds of data series to forecast. That kind of forecasting problem would benefit from the shrinkage offered by the ridge and lasso models. It would probably also be worth the effort to use a machine learning method when trying to forecast a discrete outcome like recession probability. Discrete outcomes are weird and regular linear models might give you strange results, such as probabilities lower than 0 and higher than 100, so a logit that accounts for those problems and gives you a forecast more reliable than the benchmark forecasting method is probably worth your time.
