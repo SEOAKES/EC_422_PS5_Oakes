@@ -151,3 +151,115 @@ saveRDS(penalized_race("HOUST"), "results/penalized_race_HOUST.rds")
 
 # For housing starts, the lasso model performs significantly better than the ridge model. The reason why the ridge model does so much worse here than it did for employment because the log level of housing starts is best predicted using the previous month's value of the target variable. This is some serious persistence... At any rate, the lasso model performs well in a sparse world, where there are very few parameters that matter and the rest should be dropped to zero. This is the case here, especially because one variable matters way more than the rest. With the ridge model, every data set from FRED-MD is being kept, just shrunk down, but that's not what this case needs. Similarly, an AR(1) model only predicts using the most recent lag of the target variable to predict the target variable in the next period, which is exactly what seems to work here.
 
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+ggplot(data = elec, mapping = aes(Temp, Peak)) +
+geom_point() +
+  labs(title = "Peak Daily Temperature against Daily Peak Electricity Demand",
+       subtitle = "Victoria, Australia (Jan 2012 to December 2014)",
+       y = "Daily peak half-hourly demand (in gigawatts)",
+       x = "Daily max temperature (in degrees Celsius)") +
+  theme_minimal()
+
+# The relationship between temperature and electricity demand seems to be quadratic; small changes in temperature result in larger changes in electricity demand. This is true whether the temperature increase or decreases.
+# This scatter plot is shaped this way because when temperature get extreme in either direction, people tend to use more electricity, either to cool down or heat up their homes. 
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+
+# The above code tries 12 combinations of tuning parameters to find the best parameters for the boosting model.
+# The chosen parameter combination is a depth of 2, a learning rate of 0.3, and 100 trees. Deeper trees tended to do worse than shallow ones.
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+
+saveRDS(elec_fc, "results/elect_fc.rds")
+
+# Model ranks: 1 = boosting, 2 = quadratic, 3 = forest, 4 = linear, 5 = seasonal random walk
+# Compared to what we found for total daily demand in class, this is a little different... though I'll need to check. I believe quadratic was the best in that case, followed by boosting.
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+# For the days in 2014 where the peak daily electricity demand was higher than the 2012-2013 peak (which was 8.90 GW), the boosting model and forest model were unable to forecast those days well. In comparison, the regression with Temperature squared was able to forecast for these days demand peaks that were higher than the actual peak. This is because models that use trees, like the boosting and forest models, forecast using the average of the training values of y. As a result, any value tha might end up higher or lower than any of the existing y values of the past will not be able to be forecast as well. If you want to ensure your power grid doesn't fail when electricity demand gets too high, a grid operator would be better off using the Temperature squared model.
+
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+
+saveRDS(elec_fc2, "results/elect_fc2.rds")
+
+# The temperature lag helps both models reduce their errors, but it helps the quadratic model more and makes it the most accurate overall. This really shows that choosing a model that includes better and more predictive features is much more helpful than the fancier model with more sophisticated structure.
+
